@@ -1,10 +1,13 @@
 package registry
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"path"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/flant/k8s-image-availability-exporter/pkg/store"
 	"github.com/sirupsen/logrus"
@@ -184,4 +187,53 @@ func Test_checkImageAvailability_mirrorReplacement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestChecker_Run(t *testing.T) {
+	const images = 120
+
+	var (
+		mu     sync.Mutex
+		checks = make(map[string]int)
+	)
+
+	imageStore := store.NewImageStore(func(image string) store.AvailabilityMode {
+		mu.Lock()
+		defer mu.Unlock()
+		checks[image]++
+
+		return store.Available
+	}, checkBatchSize, failedCheckBatchSize)
+
+	for i := range images {
+		imageStore.ReconcileImage(fmt.Sprintf("image_%d", i), []store.ContainerInfo{{Namespace: "ns", ControllerKind: "Deployment", ControllerName: "name", Container: "c"}})
+	}
+
+	rc := &Checker{imageStore: imageStore}
+
+	// Stop after the batches of the first pass: 120 images are checked in 3 batches of 40.
+	var (
+		batches int
+		stop    = make(chan struct{})
+		start   = time.Now()
+	)
+
+	const interval = 300 * time.Millisecond
+
+	rc.Run(stop, interval, func() {
+		batches++
+		if batches == 3 {
+			close(stop)
+		}
+	})
+
+	require.Equal(t, 3, batches)
+	require.Len(t, checks, images)
+	for image, count := range checks {
+		require.Equal(t, 1, count, image)
+	}
+
+	// The batches are spread over the interval: the third one starts after two thirds of it.
+	require.GreaterOrEqual(t, time.Since(start), interval*2/3)
+	require.Less(t, time.Since(start), interval)
 }

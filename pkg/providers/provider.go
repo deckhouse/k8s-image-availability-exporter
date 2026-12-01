@@ -2,9 +2,10 @@ package providers
 
 import (
 	corev1 "k8s.io/api/core/v1"
-	"regexp"
 
+	"github.com/flant/k8s-image-availability-exporter/pkg/providers/amazon"
 	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/sirupsen/logrus"
 )
 
 type Provider interface {
@@ -26,15 +27,16 @@ func NewProviderChain(providers ...Provider) ProviderRegistry {
 
 type ImagePullSecretsFunc func(image string) []corev1.Secret
 
-var (
-	amazonURLRegex = regexp.MustCompile(`^(\d{12})\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?/([^:]+):(.+)$`)
-)
+func (p ProviderRegistry) GetAuthKeychain(image string) (authn.Keychain, error) {
+	if _, isECR := amazon.RegionFromImage(image); isECR {
+		keychain, err := p["amazon"].GetAuthKeychain(image)
+		if err == nil {
+			return keychain, nil
+		}
 
-func (p ProviderRegistry) GetAuthKeychain(registry string) (authn.Keychain, error) {
-	switch {
-	case amazonURLRegex.MatchString(registry):
-		return p["amazon"].GetAuthKeychain(registry)
-	default:
-		return p["k8s"].GetAuthKeychain(registry)
+		// The ECR registry may still be accessible with imagePullSecrets.
+		logrus.WithField("image_name", image).Warnf("ECR authentication failed, falling back to imagePullSecrets: %v", err)
 	}
+
+	return p["k8s"].GetAuthKeychain(image)
 }

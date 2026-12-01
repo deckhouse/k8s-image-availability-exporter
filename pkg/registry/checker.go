@@ -24,7 +24,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/sirupsen/logrus"
 
 	k8sapierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -74,6 +73,8 @@ type Checker struct {
 	config registryCheckerConfig
 
 	providerRegistry providers.ProviderRegistry
+
+	pullers pullerCache
 }
 
 func NewChecker(
@@ -150,7 +151,7 @@ func NewChecker(
 	}
 	rc.controllerIndexers.serviceAccountIndexer = rc.serviceAccountInformer.Informer().GetIndexer()
 
-	_, _ = rc.deploymentsInformer.Informer().AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+	deploymentsHandler, err := rc.deploymentsInformer.Informer().AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			rc.reconcile(obj)
 		},
@@ -161,6 +162,9 @@ func NewChecker(
 			rc.reconcile(obj)
 		},
 	}, time.Minute)
+	if err != nil {
+		panic(err)
+	}
 	err = rc.deploymentsInformer.Informer().AddIndexers(imageIndexers)
 	if err != nil {
 		panic(err)
@@ -171,7 +175,7 @@ func NewChecker(
 	}
 	rc.controllerIndexers.deploymentIndexer = rc.deploymentsInformer.Informer().GetIndexer()
 
-	_, _ = rc.statefulSetsInformer.Informer().AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+	statefulSetsHandler, err := rc.statefulSetsInformer.Informer().AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			rc.reconcile(obj)
 		},
@@ -182,6 +186,9 @@ func NewChecker(
 			rc.reconcile(obj)
 		},
 	}, time.Minute)
+	if err != nil {
+		panic(err)
+	}
 	err = rc.statefulSetsInformer.Informer().AddIndexers(imageIndexers)
 	if err != nil {
 		panic(err)
@@ -192,7 +199,7 @@ func NewChecker(
 	}
 	rc.controllerIndexers.statefulSetIndexer = rc.statefulSetsInformer.Informer().GetIndexer()
 
-	_, _ = rc.daemonSetsInformer.Informer().AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+	daemonSetsHandler, err := rc.daemonSetsInformer.Informer().AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			rc.reconcile(obj)
 		},
@@ -203,6 +210,9 @@ func NewChecker(
 			rc.reconcile(obj)
 		},
 	}, time.Minute)
+	if err != nil {
+		panic(err)
+	}
 	err = rc.daemonSetsInformer.Informer().AddIndexers(imageIndexers)
 	if err != nil {
 		panic(err)
@@ -213,7 +223,7 @@ func NewChecker(
 	}
 	rc.controllerIndexers.daemonSetIndexer = rc.daemonSetsInformer.Informer().GetIndexer()
 
-	_, _ = rc.cronJobsInformer.Informer().AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+	cronJobsHandler, err := rc.cronJobsInformer.Informer().AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			rc.reconcile(obj)
 		},
@@ -224,6 +234,9 @@ func NewChecker(
 			rc.reconcile(obj)
 		},
 	}, time.Minute)
+	if err != nil {
+		panic(err)
+	}
 	err = rc.cronJobsInformer.Informer().AddIndexers(imageIndexers)
 	if err != nil {
 		panic(err)
@@ -258,6 +271,14 @@ func NewChecker(
 	go informerFactory.Start(stopCh)
 	logrus.Info("Waiting for cache sync")
 	informerFactory.WaitForCacheSync(stopCh)
+	// The caches being synced does not mean the handlers have seen all the objects yet:
+	// wait for them too, so that the first pass is planned for the complete set of images.
+	cache.WaitForCacheSync(stopCh,
+		deploymentsHandler.HasSynced,
+		statefulSetsHandler.HasSynced,
+		daemonSetsHandler.HasSynced,
+		cronJobsHandler.HasSynced,
+	)
 	logrus.Info("Caches populated successfully")
 
 	rc.imageStore.RunGC(rc.controllerIndexers.GetContainerInfosForImage)
@@ -282,8 +303,43 @@ func (rc *Checker) Collect(ch chan<- prometheus.Metric) {
 // Describe implements prometheus.Collector.
 func (rc *Checker) Describe(_ chan<- *prometheus.Desc) {}
 
-func (rc *Checker) Tick() {
-	rc.imageStore.Check()
+// Run checks all images once per interval until stop is closed.
+//
+// A pass over all images is split into batches that are spread evenly over the interval.
+// The split is done once per pass: images added during a pass are checked in the next one.
+// onBatch is called after every batch.
+func (rc *Checker) Run(stop <-chan struct{}, interval time.Duration, onBatch func()) {
+	for {
+		passStart := time.Now()
+		rc.pullers.dropUnused()
+		plan := rc.imageStore.StartPass()
+		batchInterval := interval / time.Duration(plan.Batches)
+
+		for i := range plan.Batches {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+
+			batchStart := time.Now()
+
+			rc.imageStore.Check(plan.Batch(i))
+			onBatch()
+
+			// A batch that took longer than its share of the interval is followed by the next one right away.
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Until(batchStart.Add(batchInterval))):
+			}
+		}
+
+		if took := time.Since(passStart); took > interval+interval/10 {
+			logrus.Warnf("Checking %d images took %s, which is longer than the check interval of %s",
+				plan.Normal+plan.Failed, took.Round(time.Second), interval)
+		}
+	}
 }
 
 func (rc *Checker) reconcile(obj interface{}) {
@@ -312,7 +368,7 @@ imagesLoop:
 func (rc *Checker) Check(imageName string) store.AvailabilityMode {
 	keyChain, err := rc.providerRegistry.GetAuthKeychain(imageName)
 	if err != nil {
-		logrus.Warn("error while getting keychain for: ", err)
+		logrus.WithField("image_name", imageName).Warn("error while getting keychain: ", err)
 		return store.AuthnFailure
 	}
 	log := logrus.WithField("image_name", imageName)
@@ -347,7 +403,7 @@ func (rc *Checker) checkImageAvailability(log *logrus.Entry, imageName string, k
 		Steps:    2,
 	}, func() (bool, error) {
 		var err error
-		availMode, err = check(ref, kc, rc.registryTransport)
+		availMode, err = rc.check(ref, kc)
 
 		return availMode == store.Available, err
 	})
@@ -395,9 +451,7 @@ func parseImageName(image string, defaultRegistry string, plainHTTP bool) (name.
 	return ref, nil
 }
 
-func check(ref name.Reference, kc authn.Keychain, registryTransport http.RoundTripper) (store.AvailabilityMode, error) {
-	var imgErr error
-
+func (rc *Checker) check(ref name.Reference, kc authn.Keychain) (store.AvailabilityMode, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -410,12 +464,7 @@ func check(ref name.Reference, kc authn.Keychain, registryTransport http.RoundTr
 		kc = authn.DefaultKeychain
 	}
 
-	_, imgErr = remote.Head(
-		ref,
-		remote.WithAuthFromKeychain(kc),
-		remote.WithTransport(registryTransport),
-		remote.WithContext(ctx),
-	)
+	imgErr := rc.pullers.head(ctx, ref, kc, rc.registryTransport)
 
 	var availMode store.AvailabilityMode
 	if IsAbsent(imgErr) {
@@ -426,6 +475,8 @@ func check(ref name.Reference, kc authn.Keychain, registryTransport http.RoundTr
 		availMode = store.AuthzFailure
 	} else if IsOldRegistry(imgErr) {
 		availMode = store.Available
+	} else if IsRegistryUnavailable(imgErr) {
+		availMode = store.RegistryUnavailable
 	} else if imgErr != nil {
 		availMode = store.UnknownError
 	}
