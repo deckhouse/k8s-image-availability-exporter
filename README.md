@@ -77,6 +77,8 @@ spec:
 
 Here's how to alert based on these metrics:
 
+The result of a check is kept until the next one, so `for` has to be longer than `-check-interval`.
+
 #### Prometheus
 
 ```yaml
@@ -86,6 +88,7 @@ groups:
       max by (namespace, name, container, image) (
         k8s_image_availability_exporter_available{kind="deployment"} == 0
       )
+    for: 30m
     annotations:
       message: >
         Image {{`{{ $labels.image }}`}} from container {{`{{ $labels.container }}`}}
@@ -99,6 +102,7 @@ groups:
       max by (namespace, name, container, image) (
         k8s_image_availability_exporter_available{kind="statefulset"} == 0
       )
+    for: 30m
     annotations:
       message: >
         Image {{`{{ $labels.image }}`}} from container {{`{{ $labels.container }}`}}
@@ -112,6 +116,7 @@ groups:
       max by (namespace, name, container, image) (
         k8s_image_availability_exporter_available{kind="daemonset"} == 0
       )
+    for: 30m
     annotations:
       message: >
         Image {{`{{ $labels.image }}`}} from container {{`{{ $labels.container }}`}}
@@ -125,6 +130,7 @@ groups:
       max by (namespace, name, container, image) (
         k8s_image_availability_exporter_available{kind="cronjob"} == 0
       )
+    for: 30m
     annotations:
       message: >
         Image {{`{{ $labels.image }}`}} from container {{`{{ $labels.container }}`}}
@@ -143,12 +149,16 @@ groups:
 Usage of k8s-image-availability-exporter:
   -allow-plain-http
     	whether to fallback to HTTP scheme for registries that don't support HTTPS
+  -allowed-images string
+    	tilde-separated image regexes to allow, each image will be checked against this list of regexes
+  -aws-region string
+    	AWS region for ECR authentication (default: the region from the image registry address)
   -bind-address string
     	address:port to bind /metrics endpoint to (default ":8080")
   -capath value
     	path to a file that contains CA certificates in the PEM format
   -check-interval duration
-    	image re-check interval (default 1m0s)
+    	interval in which all images are re-checked (default 10m0s)
   -default-registry string
     	default registry to use in absence of a fully qualified image name, defaults to "index.docker.io"
   -force-check-disabled-controllers value
@@ -163,6 +173,8 @@ Usage of k8s-image-availability-exporter:
     	whether to skip registries' certificate verification
 ```
 
+Every image is checked once per `-check-interval`, which takes 1 to 3 requests to its registry. Increase the interval to lower the number of requests, e.g. for registries with a request quota.
+
 ## Metrics
 
 The following metrics for Prometheus are provided:
@@ -174,6 +186,8 @@ The following metrics for Prometheus are provided:
 * `k8s_image_availability_exporter_authentication_failure` — non-zero indicates authentication error to container registry, verify imagePullSecrets.
 * `k8s_image_availability_exporter_authorization_failure` — non-zero indicates authorization error to container registry, verify imagePullSecrets.
 * `k8s_image_availability_exporter_unknown_error` — non-zero indicates an error that failed to be classified, consult exporter's logs for additional information.
+
+The metrics of an image appear after its first check and keep the result of the last check.
 
 Each metric has the following labels:
 
