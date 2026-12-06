@@ -1,17 +1,29 @@
 name: CI
 on:
   push:
-    tags:
-    - v*
     branches:
     - main
+    tags:
+    - 'v[0-9]+.[0-9]+.[0-9]+*'
   pull_request:
     branches:
     - main
 
 env:
-  REGISTRY: registry-write.deckhouse.io
-  IMAGE_NAME: k8s-image-availability-exporter/k8s-image-availability-exporter
+  REGISTRY: docker.io
+  # Override with the DOCKERHUB_IMAGE repository variable to publish elsewhere.
+  IMAGE_NAME: ${{ vars.DOCKERHUB_IMAGE || 'bilkoua/k8s-image-availability-exporter' }}
+  CHART_DIR: charts/k8s-image-availability-exporter
+  CHART_NAME: k8s-image-availability-exporter
+  HELM_VERSION: v3.22.1
+  AH_IMAGE: artifacthub/ah:v1.25.0@sha256:9933780f59b74b630a4053c7198d5a0efae7fe4f0461e547b22e0978f3c849a9
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -19,30 +31,33 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/setup-go@v6
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        go-version: '1.27'
+        persist-credentials: false
 
-    - uses: actions/checkout@v5
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
 
     - name: Test With Coverage
-      run: go test -v -race  -coverprofile=coverage.txt -covermode=atomic ./...
+      run: go test -v -race -coverprofile=coverage.txt -covermode=atomic ./...
 
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v5.4.3
-      with:
-        files: coverage.txt
+    - name: Coverage summary
+      run: |
+        go tool cover -func=coverage.txt | tail -1 | awk '{print "Test coverage: " $3}' >> "$GITHUB_STEP_SUMMARY"
 
   lint:
     name: Lint
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v5
-
-    - uses: actions/setup-go@v6
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        go-version: '1.27'
+        persist-credentials: false
+
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
 
     - name: Download golangci-lint
       run: make bin/golangci-lint
@@ -50,77 +65,45 @@ jobs:
     - name: Lint
       run: make lint
 
-  build:
-    name: Build
-
+  chart-lint:
+    name: Chart Lint
     runs-on: ubuntu-latest
-    needs: test
-
-    permissions:
-      contents: read
-      packages: write
-
-    steps:
-      - uses: actions/checkout@v5
-
-      # Login against a Docker registry except on PR
-      # https://github.com/docker/login-action
-      - name: Log into registry ${{ env.REGISTRY }}
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3.5.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ secrets.DECKHOUSE_REGISTRY_USER }}
-          password: ${{ secrets.DECKHOUSE_REGISTRY_PASSWORD }}
-
-      # Extract metadata (tags, labels) for Docker
-      # https://github.com/docker/metadata-action
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5.8.0
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-
-      # Build and push Docker image with Buildx (don't push on PR)
-      # https://github.com/docker/build-push-action
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6.18.0
-        with:
-          context: .
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            TAG=${{ github.ref_name }}
-
-  chart:
-    name: Chart
-
-    runs-on: ubuntu-latest
-    outputs:
-      changed: ${{ steps.changes.outputs.changed }}
 
     steps:
     - name: Checkout
-      uses: actions/checkout@v5
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
+        persist-credentials: false
 
     - name: Set up Helm
-      uses: azure/setup-helm@v4
+      uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       with:
-        version: v3.10.3
+        version: ${{ env.HELM_VERSION }}
 
     - name: Set up Python
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
-        python-version: "3.10"
+        python-version: "3.13"
 
     - name: Set up chart-testing
-      uses: helm/chart-testing-action@v2.7.0
+      uses: helm/chart-testing-action@720270857a28afd41e2426521a7801db09e9b510 # v2.9.0
+
+    # Chart version is checked on release; maintainer validation hits GitHub API rate limits.
+    - name: Unit tests
+      run: make chart-test
+
+    - name: Artifact Hub lint
+      run: |
+        docker run --rm -v "${GITHUB_WORKSPACE}/charts:/charts:ro" "${AH_IMAGE}" \
+          ah lint --kind helm --path /charts
 
     - name: Lint
-      run: ct lint
+      run: |
+        ct lint --all \
+          --target-branch "${{ github.event.repository.default_branch }}" \
+          --check-version-increment=false \
+          --validate-maintainers=false
 
     - name: Check generated docs
       run: |
@@ -128,63 +111,276 @@ jobs:
         test "$(git diff --name-only)" == "" \
         || ( printf >&2 "\nREADME files are not up to date (run 'make docs'), differences:\n\n%s\n\n" "$(git diff)" ; exit 1 ; )
 
-    - name: Detect changes
-      id: changes
-      run: |
-        changed=$(ct list-changed)
-        if [[ -n "$changed" ]]; then
-          echo "changed=true" >> $GITHUB_OUTPUT
-        fi
-
-  chart-test:
-    name: Chart Test
+  # Informational, separate job: third-party scan code runs without registry credentials or id-token.
+  scan:
+    name: Vulnerability Scan
     runs-on: ubuntu-latest
-    needs: chart
-    if: needs.chart.outputs.changed == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        kube: ["1.24", "1.25", "1.26"]
+    needs:
+    - test
+    - lint
+    permissions:
+      contents: read
+      security-events: write
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image for the scan (linux/amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: ${{ env.CHART_NAME }}:scan
+          build-args: |
+            TAG=${{ github.sha }}
+          outputs: type=docker,dest=${{ runner.temp }}/image.tar
+          cache-from: type=gha,scope=image
+
+      # Pinned by SHA: tags of this action were hijacked in March 2026 (GHSA-69fq-xp46-6x23).
+      - name: Scan image (SARIF report)
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          input: ${{ runner.temp }}/image.tar
+          scanners: vuln
+          format: sarif
+          output: ${{ runner.temp }}/trivy.sarif
+
+      # Fork PRs get a read-only token.
+      - name: Upload results to code scanning
+        continue-on-error: true
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/trivy.sarif
+          category: trivy-image
+
+      - name: Scan image (HIGH/CRITICAL table)
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: true
+          input: ${{ runner.temp }}/image.tar
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          output: ${{ runner.temp }}/trivy.txt
+
+      - name: Summary of HIGH/CRITICAL vulnerabilities
+        continue-on-error: true
+        run: |
+          cat "${RUNNER_TEMP}/trivy.txt"
+          {
+            echo "### Trivy: HIGH/CRITICAL vulnerabilities in the image"
+            echo '```'
+            cat "${RUNNER_TEMP}/trivy.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Build, Scan and Publish Image
+    runs-on: ubuntu-latest
+    needs:
+    - test
+    - lint
+    - chart-lint
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      stable: ${{ steps.version.outputs.stable }}
+      app_version: ${{ steps.version.outputs.app_version }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tag vX.Y.Z or vX.Y.Z-<suffix> (pre-release) sets both the app and the chart version.
+      - name: Determine version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            echo "version=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "stable=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} is neither vX.Y.Z nor vX.Y.Z-<suffix>"
+            exit 1
+          fi
+          if [[ -n "${BASH_REMATCH[3]}" ]]; then stable=false; else stable=true; fi
+          {
+            echo "version=${GITHUB_REF_NAME}"
+            echo "stable=${stable}"
+            echo "app_version=${GITHUB_REF_NAME#v}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Helm
-        uses: azure/setup-helm@v4
+        if: github.ref_type == 'tag'
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
-          version: v3.10.3
+          version: ${{ env.HELM_VERSION }}
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.10"
-
-      - name: Set up chart-testing
-        uses: helm/chart-testing-action@v2.7.0
-
-      # See https://github.com/kubernetes-sigs/kind/releases/tag/v0.17.0
-      - name: Determine KinD node image version
-        id: node_image
+      - name: Check that the chart version is not published yet
+        if: github.ref_type == 'tag'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHART_VERSION: ${{ steps.version.outputs.app_version }}
         run: |
-          case ${{ matrix.kube }} in
-            1.24)
-              NODE_IMAGE=kindest/node:v1.24.7@sha256:577c630ce8e509131eab1aea12c022190978dd2f745aac5eb1fe65c0807eb315 ;;
-            1.25)
-              NODE_IMAGE=kindest/node:v1.25.3@sha256:f52781bc0d7a19fb6c405c2af83abfeb311f130707a0e219175677e366cc45d1 ;;
-            1.26)
-              NODE_IMAGE=kindest/node:v1.26.0@sha256:691e24bd2417609db7e589e1a479b902d2e209892a10ce375fab60a8407c7352 ;;
-            esac
+          echo "${GITHUB_TOKEN}" | helm registry login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          if helm show chart "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts/${CHART_NAME}" --version "${CHART_VERSION}" >/dev/null 2>&1; then
+            echo "::error::Chart version ${CHART_VERSION} is already published"
+            exit 1
+          fi
 
-            echo "image=$NODE_IMAGE" >> $GITHUB_OUTPUT
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Create KinD cluster
-        uses: helm/kind-action@v1.12.0
+      - name: Log into Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          version: v0.17.0
-          node_image: ${{ steps.node_image.outputs.image }}
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Test
-        run: ct install
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ steps.version.outputs.stable == 'true' }}
+            type=edge
+            type=ref,event=pr
+
+      - name: Build and push Docker image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          build-args: |
+            TAG=${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=image
+          cache-to: type=gha,scope=image,mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: Install cosign
+        if: github.event_name != 'pull_request'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Keyless signature by digest, covers all tags of this build
+      - name: Sign image
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+
+  release:
+    name: Release
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    needs: publish
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Set release annotations
+        env:
+          APP_VERSION: ${{ needs.publish.outputs.app_version }}
+          STABLE: ${{ needs.publish.outputs.stable }}
+        run: |
+          if [[ "${STABLE}" == "true" ]]; then PRERELEASE=false; else PRERELEASE=true; fi
+          IMAGES="$(cat <<EOF
+          - name: ${CHART_NAME}
+            image: ${REGISTRY}/${IMAGE_NAME}:v${APP_VERSION}
+            platforms:
+              - linux/amd64
+              - linux/arm64
+          EOF
+          )"
+          export PRERELEASE IMAGES
+          yq -i '
+            .annotations["artifacthub.io/prerelease"] = strenv(PRERELEASE) |
+            .annotations["artifacthub.io/images"] = strenv(IMAGES)
+          ' "${CHART_DIR}/Chart.yaml"
+          yq '.annotations' "${CHART_DIR}/Chart.yaml"
+
+      - name: Package and push chart
+        id: chart
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_VERSION: ${{ needs.publish.outputs.app_version }}
+          CHART_VERSION: ${{ needs.publish.outputs.app_version }}
+        run: |
+          helm package "${CHART_DIR}" --destination dist --version "${CHART_VERSION}" --app-version "${APP_VERSION}"
+          echo "${GITHUB_TOKEN}" | helm registry login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          helm push "dist/${CHART_NAME}-${CHART_VERSION}.tgz" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts" 2>&1 | tee push.log
+          echo "digest=$(grep -o 'sha256:[0-9a-f]*' push.log | head -1)" >> "$GITHUB_OUTPUT"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign chart
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.chart.outputs.digest }}
+        run: |
+          echo "${GITHUB_TOKEN}" | cosign login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          cosign sign --yes "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts/${CHART_NAME}@${DIGEST}"
+
+      # Artifact Hub verified publisher metadata
+      - name: Set up oras
+        if: vars.ARTIFACTHUB_REPOSITORY_ID != ''
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+
+      - name: Push Artifact Hub repository metadata
+        if: vars.ARTIFACTHUB_REPOSITORY_ID != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY_ID: ${{ vars.ARTIFACTHUB_REPOSITORY_ID }}
+        run: |
+          echo "repositoryID: ${REPOSITORY_ID}" > artifacthub-repo.yml
+          echo "${GITHUB_TOKEN}" | oras login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          oras push "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts/${CHART_NAME}:artifacthub.io" \
+            --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
+            artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STABLE: ${{ needs.publish.outputs.stable }}
+        run: |
+          args=(--verify-tag --generate-notes)
+          if [[ "${STABLE}" != "true" ]]; then args+=(--prerelease); fi
+          gh release create "${GITHUB_REF_NAME}" "${args[@]}" dist/*.tgz

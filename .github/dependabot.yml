@@ -5,12 +5,27 @@ updates:
     directory: "/" # Location of package manifests
     schedule:
       interval: "weekly"
+    groups:
+      kubernetes:
+        patterns:
+          - "k8s.io/*"
+          - "sigs.k8s.io/*"
+      aws:
+        patterns:
+          - "github.com/aws/*"
+    ignore:
+      # Follows k8s.io/apimachinery; newer versions break the build
+      - dependency-name: "k8s.io/kube-openapi"
 
   # Dependencies listed in .github/workflows/*.yml
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      docker-actions:
+        patterns:
+          - "docker/*"
 
   # Dependencies listed in Dockerfile
   - package-ecosystem: "docker"
