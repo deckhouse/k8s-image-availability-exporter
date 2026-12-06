@@ -260,6 +260,10 @@ func (ci ControllerIndexers) GetContainerInfosForImage(image string) (ret []stor
 }
 
 func (ci ControllerIndexers) GetImagePullSecrets(image string) []corev1.Secret {
+	if ci.secretIndexer == nil {
+		return nil
+	}
+
 	objs := ci.GetObjectsByImageIndex(image)
 
 	var refSet = map[string]struct{}{}

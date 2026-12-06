@@ -1,9 +1,13 @@
 package registry
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"io"
+	"net"
 	"net/http"
 	"path"
+	"syscall"
 	"testing"
 
 	"github.com/flant/k8s-image-availability-exporter/pkg/store"
@@ -60,6 +64,7 @@ func Test_checkImageAvailability_mirrorReplacement(t *testing.T) {
 		image                    string
 		mirrorsMap               map[string]string      // Default nil
 		responseStatus           int                    // Default http.StatusOK
+		responseErr              error                  // Transport error instead of a response
 		expectedHost             string                 // Default "" (Skip assertion if empty)
 		expectedAvailabilityMode store.AvailabilityMode // Default store.Available
 	}{
@@ -92,6 +97,42 @@ func Test_checkImageAvailability_mirrorReplacement(t *testing.T) {
 			image:                    "test:latest",
 			responseStatus:           http.StatusForbidden,
 			expectedAvailabilityMode: store.AuthzFailure,
+		},
+		{
+			name:                     "check statuses tooManyRequests",
+			image:                    "test:latest",
+			responseStatus:           http.StatusTooManyRequests,
+			expectedAvailabilityMode: store.RegistryUnavailable,
+		},
+		{
+			name:                     "check statuses serviceUnavailable",
+			image:                    "test:latest",
+			responseStatus:           http.StatusServiceUnavailable,
+			expectedAvailabilityMode: store.RegistryUnavailable,
+		},
+		{
+			name:                     "check connection refused",
+			image:                    "test:latest",
+			responseErr:              &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+			expectedAvailabilityMode: store.RegistryUnavailable,
+		},
+		{
+			name:                     "check connection closed by the registry",
+			image:                    "test:latest",
+			responseErr:              io.ErrUnexpectedEOF,
+			expectedAvailabilityMode: store.RegistryUnavailable,
+		},
+		{
+			name:                     "check certificate verification failed during the handshake",
+			image:                    "test:latest",
+			responseErr:              &net.OpError{Op: "remote error", Err: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}},
+			expectedAvailabilityMode: store.UnknownError,
+		},
+		{
+			name:                     "check untrusted certificate",
+			image:                    "test:latest",
+			responseErr:              x509.UnknownAuthorityError{},
+			expectedAvailabilityMode: store.UnknownError,
 		},
 		{
 			name:                     "check statuses requestTimeout",
@@ -143,6 +184,7 @@ func Test_checkImageAvailability_mirrorReplacement(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(tt *testing.T) {
+			tt.Parallel() // failed checks are retried with a backoff of a few seconds
 
 			var actualHost string
 
@@ -153,6 +195,9 @@ func Test_checkImageAvailability_mirrorReplacement(t *testing.T) {
 
 			mockRoundTripFunc := func(req *http.Request) (*http.Response, error) {
 				actualHost = req.Host
+				if test.responseErr != nil {
+					return nil, test.responseErr
+				}
 
 				return &http.Response{
 					StatusCode: responseStatus,

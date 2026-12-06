@@ -1,6 +1,7 @@
 package store
 
 import (
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,8 @@ type ContainerInfo struct {
 type ImageInfo struct {
 	ContainerInfo map[ContainerInfo]struct{}
 	AvailMode     AvailabilityMode
+	// Checked images only have metrics
+	Checked bool
 }
 
 type ImageStore struct {
@@ -54,26 +57,50 @@ type ImageStore struct {
 	imageSet map[string]ImageInfo
 	queue    *deque.Deque[string]
 	errQueue *deque.Deque[string]
+	// tracked images are queued or being checked: an image added back is not queued twice
+	tracked map[string]struct{}
 
 	check checkFunc
 
-	concurrentNormalChecks int
-	concurrentErrorChecks  int
+	normalBatchSize int
+	failedBatchSize int
+}
+
+// PassPlan is one pass over all queued images split into batches.
+type PassPlan struct {
+	Batches int
+	Normal  int
+	Failed  int
+}
+
+// Batch returns the number of images to check in the i-th batch; the batches add up to Normal and Failed.
+func (p PassPlan) Batch(i int) (normal, failed int) {
+	share := func(total int) int {
+		return total*(i+1)/p.Batches - total*i/p.Batches
+	}
+	return share(p.Normal), share(p.Failed)
 }
 
 type checkFunc func(imageName string) AvailabilityMode
 type gcFunc func(image string) []ContainerInfo
 
-func NewImageStore(check checkFunc, concurrentNormalChecks, concurrentErrorChecks int) *ImageStore {
+func newQueue(baseCap int) *deque.Deque[string] {
+	q := &deque.Deque[string]{}
+	q.SetBaseCap(baseCap)
+	return q
+}
+
+func NewImageStore(check checkFunc, normalBatchSize, failedBatchSize int) *ImageStore {
 	return &ImageStore{
 		imageSet: make(map[string]ImageInfo),
-		queue:    deque.New[string](2048, 2048),
-		errQueue: deque.New[string](512, 512),
+		queue:    newQueue(2048),
+		errQueue: newQueue(512),
+		tracked:  make(map[string]struct{}),
 
 		check: check,
 
-		concurrentNormalChecks: concurrentNormalChecks,
-		concurrentErrorChecks:  concurrentErrorChecks,
+		normalBatchSize: normalBatchSize,
+		failedBatchSize: failedBatchSize,
 	}
 }
 
@@ -103,6 +130,9 @@ func (s *ImageStore) ExtractMetrics() (ret []prometheus.Metric) {
 	defer s.lock.RUnlock()
 
 	for imageName, info := range s.imageSet {
+		if !info.Checked {
+			continue
+		}
 		for containerInfo := range info.ContainerInfo {
 			ret = append(ret, newNamedConstMetrics(containerInfo.ControllerKind, containerInfo.ControllerName,
 				containerInfo.Namespace, containerInfo.Container, imageName, info.AvailMode)...)
@@ -125,7 +155,10 @@ func (s *ImageStore) ReconcileImage(imageName string, containerInfos []Container
 		containerInfoMap := containerInfoSliceToSet(containerInfos)
 
 		s.imageSet[imageName] = ImageInfo{ContainerInfo: containerInfoMap}
-		s.queue.PushBack(imageName)
+		if _, ok := s.tracked[imageName]; !ok {
+			s.tracked[imageName] = struct{}{}
+			s.queue.PushBack(imageName)
+		}
 
 		return
 	}
@@ -137,69 +170,85 @@ func (s *ImageStore) ReconcileImage(imageName string, containerInfos []Container
 	s.imageSet[imageName] = imageInfo
 }
 
-func (s *ImageStore) Check() {
-	var (
-		normalChecks = s.concurrentNormalChecks
-		errChecks    = s.concurrentErrorChecks
-	)
+// StartPass plans a pass over the queued images. The queues are sorted, so the images of a repository
+// are checked together and share the authentication.
+func (s *ImageStore) StartPass() PassPlan {
+	s.lock.Lock()
+	defer s.lock.Unlock()
 
-	if qLen := s.queue.Len(); qLen < s.concurrentNormalChecks {
-		normalChecks = qLen
+	sortQueue(s.queue)
+	sortQueue(s.errQueue)
+
+	normal, failed := s.queue.Len(), s.errQueue.Len()
+	return PassPlan{
+		Batches: max(1, ceilDiv(normal, s.normalBatchSize), ceilDiv(failed, s.failedBatchSize)),
+		Normal:  normal,
+		Failed:  failed,
 	}
-	if qLen := s.errQueue.Len(); qLen < s.concurrentErrorChecks {
-		errChecks = qLen
-	}
-
-	errPops := s.popCheckPush(true, errChecks)
-
-	if errPops < errChecks {
-		normalChecks += errChecks - errPops
-	}
-
-	_ = s.popCheckPush(false, normalChecks)
 }
 
-func (s *ImageStore) popCheckPush(errQ bool, count int) (pops int) {
-	for pops < count {
-		s.lock.Lock()
-		var imageRaw interface{}
-		if errQ {
-			imageRaw = s.errQueue.PopFront()
-		} else {
-			imageRaw = s.queue.PopFront()
-		}
-		pops++
-		image := imageRaw.(string)
+func sortQueue(queue *deque.Deque[string]) {
+	images := make([]string, queue.Len())
+	for i := range images {
+		images[i] = queue.At(i)
+	}
+	slices.Sort(images)
+	for i, image := range images {
+		queue.Set(i, image)
+	}
+}
 
-		_, ok := s.imageSet[image]
-		if !ok {
-			s.lock.Unlock()
-			continue
-		}
-		s.lock.Unlock()
+func ceilDiv(a, b int) int {
+	if b <= 0 {
+		return 0
+	}
+	return (a + b - 1) / b
+}
 
-		availMode := s.check(image)
+// Check concurrently checks a batch of failed and normal images.
+func (s *ImageStore) Check(normal, failed int) {
+	s.lock.Lock()
+	images := append(s.pop(s.errQueue, failed), s.pop(s.queue, normal)...)
+	s.lock.Unlock()
 
-		s.lock.Lock()
+	results := make([]AvailabilityMode, len(images))
+	var wg sync.WaitGroup
+	for i, image := range images {
+		wg.Go(func() { results[i] = s.check(image) })
+	}
+	wg.Wait()
 
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	for i, image := range images {
 		imageInfo, ok := s.imageSet[image]
 		if !ok {
-			s.lock.Unlock()
+			delete(s.tracked, image)
 			continue
 		}
-		imageInfo.AvailMode = availMode
+		imageInfo.AvailMode = results[i]
+		imageInfo.Checked = true
 		s.imageSet[image] = imageInfo
 
-		if availMode == Available {
+		if results[i] == Available {
 			s.queue.PushBack(image)
 		} else {
 			s.errQueue.PushBack(image)
 		}
-
-		s.lock.Unlock()
 	}
+}
 
-	return
+// pop takes up to n images that are still used. s.lock must be held.
+func (s *ImageStore) pop(queue *deque.Deque[string], n int) (images []string) {
+	for len(images) < n && queue.Len() > 0 {
+		image := queue.PopFront()
+		if _, ok := s.imageSet[image]; !ok {
+			delete(s.tracked, image)
+			continue
+		}
+		images = append(images, image)
+	}
+	return images
 }
 
 func containerInfoSliceToSet(containerInfos []ContainerInfo) map[ContainerInfo]struct{} {

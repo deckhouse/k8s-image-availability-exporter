@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/flant/k8s-image-availability-exporter/pkg/providers"
-	"github.com/flant/k8s-image-availability-exporter/pkg/providers/amazon"
 	"github.com/flant/k8s-image-availability-exporter/pkg/providers/k8s"
 	"github.com/flant/k8s-image-availability-exporter/pkg/version"
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -24,9 +23,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/sirupsen/logrus"
 
+	corev1 "k8s.io/api/core/v1"
 	k8sapierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	appsv1informers "k8s.io/client-go/informers/apps/v1"
@@ -69,16 +68,20 @@ type Checker struct {
 
 	registryTransport http.RoundTripper
 
-	kubeClient *kubernetes.Clientset
+	kubeClient kubernetes.Interface
 
 	config registryCheckerConfig
 
 	providerRegistry providers.ProviderRegistry
+
+	limiter *registryLimiter
+	pullers pullerCache
+	after   func(time.Duration) <-chan time.Time
 }
 
 func NewChecker(
 	stopCh <-chan struct{},
-	kubeClient *kubernetes.Clientset,
+	kubeClient kubernetes.Interface,
 	skipVerify bool,
 	plainHTTP bool,
 	caPths []string,
@@ -88,7 +91,8 @@ func NewChecker(
 	defaultRegistry string,
 	namespaceLabel string,
 	mirrorsMap map[string]string,
-	awsRegion string,
+	amazonProvider providers.Provider,
+	registryConcurrency int,
 ) *Checker {
 	informerFactory := informers.NewSharedInformerFactory(kubeClient, time.Hour)
 
@@ -127,6 +131,7 @@ func NewChecker(
 		allowedImagesRegex: allowedImages,
 
 		registryTransport: roundTripper,
+		limiter:           newRegistryLimiter(registryConcurrency),
 
 		kubeClient: kubeClient,
 
@@ -144,6 +149,15 @@ func NewChecker(
 		panic(err)
 	}
 	rc.controllerIndexers.namespaceIndexer = rc.namespacesInformer.Informer().GetIndexer()
+	// Workloads skipped before their namespace was known or labeled.
+	_, _ = rc.namespacesInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) {
+			rc.reconcileNamespace(obj.(*corev1.Namespace).Name)
+		},
+		UpdateFunc: func(_, newObj interface{}) {
+			rc.reconcileNamespace(newObj.(*corev1.Namespace).Name)
+		},
+	})
 
 	if err != nil {
 		panic(err)
@@ -234,40 +248,87 @@ func NewChecker(
 	}
 	rc.controllerIndexers.cronJobIndexer = rc.cronJobsInformer.Informer().GetIndexer()
 
-	namespace := "default"
-	// Create a context
-	ctx := context.Background()
-	// Attempt to list secrets in the default namespace
-	_, enumerr := kubeClient.CoreV1().Secrets(namespace).List(ctx, metav1.ListOptions{ResourceVersion: "0"})
-	if statusError, isStatus := enumerr.(*k8sapierrors.StatusError); isStatus {
-		if statusError.ErrStatus.Code == 401 {
-			logrus.Warn("The provided ServiceAccount is not able to list secrets. The check for images in private registries requires 'spec.imagePullSecrets' to be configured correctly.")
-		} else {
-			logrus.WithFields(logrus.Fields{
-				"error_message": statusError.ErrStatus.Message,
-			}).Error("Error trying to list secrets")
-		}
-	} else if err != nil {
+	secretIndexer, err := newSecretIndexer(context.Background(), kubeClient, rc.secretsInformer)
+	if err != nil {
 		logrus.Fatal(err.Error())
-	} else {
-		rc.controllerIndexers.secretIndexer = rc.secretsInformer.Informer().GetIndexer()
 	}
+	rc.controllerIndexers.secretIndexer = secretIndexer
 
 	rc.controllerIndexers.forceCheckDisabledControllerKinds = forceCheckDisabledControllerKinds
 
-	go informerFactory.Start(stopCh)
+	informerFactory.Start(stopCh)
 	logrus.Info("Waiting for cache sync")
-	informerFactory.WaitForCacheSync(stopCh)
+	for informerType, synced := range informerFactory.WaitForCacheSync(stopCh) {
+		if !synced {
+			logrus.Fatalf("Cache of %v is not synced", informerType)
+		}
+	}
 	logrus.Info("Caches populated successfully")
 
+	// Handlers are asynchronous: queue every image for the first pass.
+	for _, indexer := range []cache.Indexer{
+		rc.controllerIndexers.deploymentIndexer,
+		rc.controllerIndexers.statefulSetIndexer,
+		rc.controllerIndexers.daemonSetIndexer,
+		rc.controllerIndexers.cronJobIndexer,
+	} {
+		for _, obj := range indexer.List() {
+			rc.reconcile(obj)
+		}
+	}
+
 	rc.imageStore.RunGC(rc.controllerIndexers.GetContainerInfosForImage)
-	registry := providers.NewProviderChain(
-		amazon.NewProvider(awsRegion),
-		k8s.NewProvider(rc.controllerIndexers.GetImagePullSecrets),
-	)
+	chain := []providers.Provider{k8s.NewProvider(rc.controllerIndexers.GetImagePullSecrets)}
+	if amazonProvider != nil {
+		chain = append(chain, amazonProvider)
+	}
+	registry := providers.NewProviderChain(chain...)
 	rc.providerRegistry = registry
 
 	return rc
+}
+
+// newSecretIndexer returns nil if Secrets can't be listed: an informer without access
+// never syncs and WaitForCacheSync would block forever.
+func newSecretIndexer(ctx context.Context, kubeClient kubernetes.Interface, secretsInformer corev1informers.SecretInformer) (cache.Indexer, error) {
+	_, err := kubeClient.CoreV1().Secrets(metav1.NamespaceDefault).List(ctx, metav1.ListOptions{ResourceVersion: "0", Limit: 1})
+
+	var status k8sapierrors.APIStatus
+	switch {
+	case err == nil:
+		informer := secretsInformer.Informer()
+		if err := informer.SetTransform(keepOnlyPullSecretData); err != nil {
+			return nil, err
+		}
+		return informer.GetIndexer(), nil
+	case k8sapierrors.IsUnauthorized(err) || k8sapierrors.IsForbidden(err):
+		logrus.Warn("The provided ServiceAccount is not able to list secrets. The check for images in private registries requires 'spec.imagePullSecrets' to be configured correctly.")
+		return nil, nil
+	case errors.As(err, &status):
+		logrus.WithFields(logrus.Fields{
+			"error_message": status.Status().Message,
+		}).Error("Error trying to list secrets, image pull secrets will not be used")
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("listing secrets: %w", err)
+	}
+}
+
+// keepOnlyPullSecretData drops the data of Secrets that cannot be image pull secrets.
+func keepOnlyPullSecretData(obj interface{}) (interface{}, error) {
+	secret, ok := obj.(*corev1.Secret)
+	if !ok || secret.Type == corev1.SecretTypeDockerConfigJson || secret.Type == corev1.SecretTypeDockercfg {
+		return obj, nil
+	}
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            secret.Name,
+			Namespace:       secret.Namespace,
+			UID:             secret.UID,
+			ResourceVersion: secret.ResourceVersion,
+		},
+		Type: secret.Type,
+	}, nil
 }
 
 // Collect implements prometheus.Collector.
@@ -282,8 +343,64 @@ func (rc *Checker) Collect(ch chan<- prometheus.Metric) {
 // Describe implements prometheus.Collector.
 func (rc *Checker) Describe(_ chan<- *prometheus.Desc) {}
 
-func (rc *Checker) Tick() {
-	rc.imageStore.Check()
+// Run checks all images once per interval in batches spread evenly over it; onBatch is called after each batch.
+func (rc *Checker) Run(stop <-chan struct{}, interval time.Duration, onBatch func()) {
+	for {
+		passStart := time.Now()
+		images, ok := rc.runPass(stop, interval, onBatch)
+		if !ok {
+			return
+		}
+		if took := time.Since(passStart); took > interval+interval/10 {
+			logrus.Warnf("Checking %d images took %s, which is longer than the check interval of %s",
+				images, took.Round(time.Second), interval)
+		}
+	}
+}
+
+func (rc *Checker) wait(d time.Duration) <-chan time.Time {
+	if rc.after != nil {
+		return rc.after(d)
+	}
+	return time.After(d)
+}
+
+// runPass checks every queued image once; ok is false when stopped.
+func (rc *Checker) runPass(stop <-chan struct{}, interval time.Duration, onBatch func()) (images int, ok bool) {
+	rc.pullers.dropUnused()
+	plan := rc.imageStore.StartPass()
+	batchInterval := interval / time.Duration(plan.Batches)
+
+	for i := range plan.Batches {
+		batchStart := time.Now()
+		rc.imageStore.Check(plan.Batch(i))
+		onBatch()
+
+		select {
+		case <-stop:
+			return plan.Normal + plan.Failed, false
+		case <-rc.wait(time.Until(batchStart.Add(batchInterval))):
+		}
+	}
+	return plan.Normal + plan.Failed, true
+}
+
+func (rc *Checker) reconcileNamespace(namespace string) {
+	for _, indexer := range []cache.Indexer{
+		rc.controllerIndexers.deploymentIndexer,
+		rc.controllerIndexers.statefulSetIndexer,
+		rc.controllerIndexers.daemonSetIndexer,
+		rc.controllerIndexers.cronJobIndexer,
+	} {
+		objs, err := indexer.ByIndex(cache.NamespaceIndex, namespace)
+		if err != nil {
+			logrus.WithError(err).Error("Listing workloads of namespace ", namespace)
+			continue
+		}
+		for _, obj := range objs {
+			rc.reconcile(obj)
+		}
+	}
 }
 
 func (rc *Checker) reconcile(obj interface{}) {
@@ -341,13 +458,15 @@ func (rc *Checker) checkImageAvailability(log *logrus.Entry, imageName string, k
 		return checkImageNameParseErr(log, err)
 	}
 
+	defer rc.limiter.acquire(ref.Context().RegistryStr())()
+
 	imgErr := wait.ExponentialBackoff(wait.Backoff{
 		Duration: time.Second,
 		Factor:   2,
 		Steps:    2,
 	}, func() (bool, error) {
 		var err error
-		availMode, err = check(ref, kc, rc.registryTransport)
+		availMode, err = rc.check(ref, kc)
 
 		return availMode == store.Available, err
 	})
@@ -395,8 +514,7 @@ func parseImageName(image string, defaultRegistry string, plainHTTP bool) (name.
 	return ref, nil
 }
 
-func check(ref name.Reference, kc authn.Keychain, registryTransport http.RoundTripper) (store.AvailabilityMode, error) {
-	var imgErr error
+func (rc *Checker) check(ref name.Reference, kc authn.Keychain) (store.AvailabilityMode, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -410,12 +528,7 @@ func check(ref name.Reference, kc authn.Keychain, registryTransport http.RoundTr
 		kc = authn.DefaultKeychain
 	}
 
-	_, imgErr = remote.Head(
-		ref,
-		remote.WithAuthFromKeychain(kc),
-		remote.WithTransport(registryTransport),
-		remote.WithContext(ctx),
-	)
+	imgErr := rc.pullers.head(ctx, ref, kc, rc.registryTransport)
 
 	var availMode store.AvailabilityMode
 	if IsAbsent(imgErr) {
@@ -424,6 +537,8 @@ func check(ref name.Reference, kc authn.Keychain, registryTransport http.RoundTr
 		availMode = store.AuthnFailure
 	} else if IsAuthzFail(imgErr) {
 		availMode = store.AuthzFailure
+	} else if IsRegistryUnavailable(imgErr) {
+		availMode = store.RegistryUnavailable
 	} else if IsOldRegistry(imgErr) {
 		availMode = store.Available
 	} else if imgErr != nil {

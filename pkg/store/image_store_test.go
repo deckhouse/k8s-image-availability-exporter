@@ -3,7 +3,9 @@ package store
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -41,10 +43,18 @@ func TestImageStore_AddOrUpdateImage(t *testing.T) {
 
 	insertImagesIntoStore(t, store, 3, 2, info)
 
-	store.Check()
+	checkAll(store)
 
 	metrics := store.ExtractMetrics()
 	require.Len(t, metrics, 70)
+}
+
+// checkAll checks every queued image once.
+func checkAll(s *ImageStore) {
+	plan := s.StartPass()
+	for i := range plan.Batches {
+		s.Check(plan.Batch(i))
+	}
 }
 
 func reconcile(t *testing.T) func(imageName string) AvailabilityMode {
@@ -67,7 +77,7 @@ func TestImageStore_ExtractMetrics(t *testing.T) {
 
 		store := NewImageStore(reconcile(t), 2, 3)
 		insertImagesIntoStore(t, store, 0, 0, nil)
-		store.Check()
+		checkAll(store)
 
 		metrics := store.ExtractMetrics()
 		assert.Empty(t, metrics)
@@ -175,7 +185,7 @@ func TestImageStore_ExtractMetrics(t *testing.T) {
 		}
 
 		insertImagesIntoStore(t, store, 1, 0, info)
-		store.Check()
+		checkAll(store)
 
 		metrics := store.ExtractMetrics()
 		require.Len(t, metrics, len(expectedMetrics))
@@ -385,7 +395,7 @@ func TestImageStore_ExtractMetrics(t *testing.T) {
 		}
 
 		insertImagesIntoStore(t, store, 1, 0, info)
-		store.Check()
+		checkAll(store)
 
 		metrics := store.ExtractMetrics()
 		require.Len(t, metrics, len(expectedMetrics))
@@ -402,4 +412,33 @@ func TestImageStore_ExtractMetrics(t *testing.T) {
 
 		assert.ElementsMatch(t, expectedMetricsStr, returnedMetricsStr)
 	})
+}
+
+// A slow registry must not delay the other checks of the batch.
+func TestImageStore_ChecksBatchConcurrently(t *testing.T) {
+	images := []string{"a:1", "b:1", "c:1"}
+
+	var inFlight sync.WaitGroup
+	inFlight.Add(len(images))
+	allStarted := make(chan struct{})
+	go func() { inFlight.Wait(); close(allStarted) }()
+
+	s := NewImageStore(func(string) AvailabilityMode {
+		inFlight.Done()
+		select {
+		case <-allStarted: // every check of the batch is running at the same time
+			return Available
+		case <-time.After(5 * time.Second):
+			return UnknownError
+		}
+	}, len(images), 0)
+	for _, image := range images {
+		s.ReconcileImage(image, []ContainerInfo{{Namespace: "ns", ControllerKind: "Deployment", ControllerName: "app", Container: image}})
+	}
+
+	checkAll(s)
+
+	for _, image := range images {
+		require.Equal(t, Available, s.imageSet[image].AvailMode, image)
+	}
 }

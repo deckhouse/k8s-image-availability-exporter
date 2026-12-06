@@ -12,6 +12,7 @@ import (
 	"github.com/flant/k8s-image-availability-exporter/pkg/cli"
 	"github.com/flant/k8s-image-availability-exporter/pkg/handlers"
 	"github.com/flant/k8s-image-availability-exporter/pkg/logging"
+	"github.com/flant/k8s-image-availability-exporter/pkg/providers/amazon"
 	"github.com/flant/k8s-image-availability-exporter/pkg/registry"
 	"github.com/flant/k8s-image-availability-exporter/pkg/version"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -21,7 +22,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/sample-controller/pkg/signals"
@@ -33,20 +33,25 @@ func main() {
 	mirrors := newMirrorMap()
 	forceCheckDisabledControllerKindsParser := cli.NewForceCheckDisabledControllerKindsParser()
 
-	imageCheckInterval := flag.Duration("check-interval", time.Minute, "image re-check interval")
+	imageCheckInterval := flag.Duration("check-interval", 10*time.Minute, "time in which all images are checked")
 	ignoredImagesStr := flag.String("ignored-images", "", "tilde-separated image regexes to ignore, each image will be checked against this list of regexes")
+	registryConcurrency := flag.Int("registry-concurrency", 5, "maximum number of concurrent checks per registry")
 	allowedImagesStr := flag.String("allowed-images", "", "tilde-separated image regexes to allow, each image will be checked against this list of regexes")
 	bindAddr := flag.String("bind-address", ":8080", "address:port to bind /metrics endpoint to")
 	namespaceLabels := flag.String("namespace-label", "", "namespace label for checks, a namespace with the label set to false is skipped")
 	insecureSkipVerify := flag.Bool("skip-registry-cert-verification", false, "whether to skip registries' certificate verification")
 	plainHTTP := flag.Bool("allow-plain-http", false, "whether to fallback to HTTP scheme for registries that don't support HTTPS") // named after the ctr cli flag
 	defaultRegistry := flag.String("default-registry", "", fmt.Sprintf("default registry to use in absence of a fully qualified image name, defaults to %q", name.DefaultRegistry))
-	awsRegion := flag.String("aws-region", "", "AWS region for ECR authentication")
+	awsRegion := flag.String("aws-region", "", "AWS region for ECR authentication, defaults to the region of the image registry")
 	flag.Var(&cp, "capath", "path to a file that contains CA certificates in the PEM format") // named after the curl cli flag
 	flag.Var(&mirrors, "image-mirror", "Add a mirror repository (format: original=mirror)")
 	flag.Func("force-check-disabled-controllers", `comma-separated list of controller kinds for which image is forcibly checked, even when workloads are disabled or suspended. Acceptable values include "Deployment", "StatefulSet", "DaemonSet", "Cronjob" or "*" for all kinds (this option is case-insensitive)`, forceCheckDisabledControllerKindsParser.Parse)
 
 	flag.Parse()
+
+	if *registryConcurrency < 1 {
+		logrus.Fatal("-registry-concurrency must be at least 1")
+	}
 
 	logrus.SetFormatter(&logrus.TextFormatter{
 		FullTimestamp: true,
@@ -104,7 +109,8 @@ func main() {
 		*defaultRegistry,
 		*namespaceLabels,
 		mirrors,
-		*awsRegion,
+		amazon.NewProvider(*awsRegion),
+		*registryConcurrency,
 	)
 	prometheus.MustRegister(registryChecker)
 
@@ -116,10 +122,7 @@ func main() {
 
 	handlers.UpdateHealth(true)
 
-	wait.Until(func() {
-		registryChecker.Tick()
-		liveTicksCounter.Inc()
-	}, *imageCheckInterval, stopCh.Done())
+	registryChecker.Run(stopCh.Done(), *imageCheckInterval, liveTicksCounter.Inc)
 }
 
 /* Custom flag types */

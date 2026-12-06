@@ -24,7 +24,14 @@ func NewProvider(pullSecretsGetter func(image string) []corev1.Secret) *Provider
 	}
 }
 
-func (p Provider) correctDockerRegistry(secrets []corev1.Secret) ([]corev1.Secret, error) {
+// correctDockerRegistry returns copies of the secrets: the originals come from the informer cache
+// and are shared between concurrent checks.
+func (p Provider) correctDockerRegistry(cached []corev1.Secret) ([]corev1.Secret, error) {
+	secrets := make([]corev1.Secret, len(cached))
+	for i := range cached {
+		secrets[i] = *cached[i].DeepCopy()
+	}
+
 	for i, secret := range secrets {
 		if secret.Type != corev1.SecretTypeDockerConfigJson && secret.Type != corev1.SecretTypeDockercfg {
 			continue
