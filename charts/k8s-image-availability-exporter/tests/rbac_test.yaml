@@ -1,0 +1,98 @@
+suite: rbac
+templates:
+  - templates/rbac.yaml
+  - templates/service-account.yaml
+release:
+  name: k8s-iae
+  namespace: monitoring
+capabilities:
+  majorVersion: 1
+  minorVersion: 34
+tests:
+  - it: grants access to Secrets by default
+    template: templates/rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [secrets]
+            verbs: [list, watch, get]
+
+  - it: does not grant access to Secrets with useSecretsForPrivateRepositories=false
+    template: templates/rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    set:
+      k8sImageAvailabilityExporter.useSecretsForPrivateRepositories: false
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [secrets]
+            verbs: [list, watch, get]
+          any: true
+
+  - it: grants read-only access to the watched resources
+    template: templates/rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [apps]
+            resources: [deployments, daemonsets, statefulsets]
+            verbs: [list, watch, get]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [batch]
+            resources: [cronjobs]
+            verbs: [list, watch, get]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [namespaces]
+            verbs: [list, watch, get]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [serviceaccounts]
+            verbs: [get, list, watch]
+
+  - it: binds the ClusterRole to the ServiceAccount in the release namespace
+    template: templates/rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRoleBinding
+    asserts:
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: k8s-iae-k8s-image-availability-exporter
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: k8s-iae-k8s-image-availability-exporter
+              namespace: monitoring
+
+  - it: creates the ServiceAccount
+    template: templates/service-account.yaml
+    asserts:
+      - isKind:
+          of: ServiceAccount
+      - equal:
+          path: metadata.name
+          value: k8s-iae-k8s-image-availability-exporter

@@ -1,0 +1,46 @@
+suite: pod disruption budget
+templates:
+  - templates/poddisruptionbudget.yaml
+release:
+  name: k8s-iae
+  namespace: monitoring
+capabilities:
+  majorVersion: 1
+  minorVersion: 34
+tests:
+  - it: is not rendered by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders with minAvailable
+    set:
+      podDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+    asserts:
+      - isKind:
+          of: PodDisruptionBudget
+      - isAPIVersion:
+          of: policy/v1
+      - equal:
+          path: spec.minAvailable
+          value: 1
+      - notExists:
+          path: spec.maxUnavailable
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app: k8s-iae-k8s-image-availability-exporter
+
+  - it: renders with maxUnavailable as a percentage
+    set:
+      podDisruptionBudget:
+        enabled: true
+        maxUnavailable: 50%
+    asserts:
+      - equal:
+          path: spec.maxUnavailable
+          value: 50%
+      - notExists:
+          path: spec.minAvailable

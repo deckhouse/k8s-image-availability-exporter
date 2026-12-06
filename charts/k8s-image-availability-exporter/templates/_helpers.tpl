@@ -27,6 +27,19 @@ If release name contains chart name it will be used as a full name.
 {{- end -}}
 
 {{/*
+Image tag: "v" + appVersion of a released chart, "edge" for the unreleased one (appVersion 0.0.0).
+*/}}
+{{- define "k8s-image-availability-exporter.imageTag" -}}
+{{- if .Values.k8sImageAvailabilityExporter.image.tag -}}
+{{- .Values.k8sImageAvailabilityExporter.image.tag -}}
+{{- else if eq .Chart.AppVersion "0.0.0" -}}
+edge
+{{- else -}}
+{{- printf "v%s" .Chart.AppVersion -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Create chart name and version as used by the chart label.
 */}}
 {{- define "k8s-image-availability-exporter.chart" -}}

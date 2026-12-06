@@ -29,7 +29,7 @@ spec:
       {{- end }}
       {{- with .Values.serviceMonitor.tlsConfig }}
       tlsConfig:
-        {{- toYaml .| nindent 6 }}
+        {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.serviceMonitor.scrapeTimeout }}
       scrapeTimeout: {{ . }}

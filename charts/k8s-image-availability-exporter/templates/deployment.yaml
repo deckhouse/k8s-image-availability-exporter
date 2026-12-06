@@ -24,9 +24,12 @@ spec:
       app: {{ template "k8s-image-availability-exporter.fullname" . }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
-      annotations: {{- toYaml . | nindent 8 }}
-      {{- end }}
+      annotations:
+        # Secrets access is checked on startup
+        checksum/rbac: {{ include (print $.Template.BasePath "/rbac.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       labels:
         app: {{ template "k8s-image-availability-exporter.fullname" . }}
     spec:
@@ -51,7 +54,7 @@ spec:
         ports:
         - containerPort: 8080
           name: http
-        image: {{ .Values.k8sImageAvailabilityExporter.image.repository }}:{{ .Values.k8sImageAvailabilityExporter.image.tag | default (printf "v%s" .Chart.AppVersion) }}
+        image: {{ .Values.k8sImageAvailabilityExporter.image.repository }}:{{ include "k8s-image-availability-exporter.imageTag" . }}
         imagePullPolicy: {{ .Values.k8sImageAvailabilityExporter.image.pullPolicy }}
         securityContext:
           {{- toYaml .Values.securityContext | nindent 12 }}

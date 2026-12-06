@@ -1,0 +1,353 @@
+suite: deployment
+templates:
+  - templates/deployment.yaml
+  # included by deployment.yaml (checksum/rbac)
+  - templates/rbac.yaml
+release:
+  name: k8s-iae
+  namespace: monitoring
+chart:
+  version: 9.9.9
+  appVersion: 1.2.3
+capabilities:
+  majorVersion: 1
+  minorVersion: 34
+tests:
+  - it: renders with the defaults
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - isKind:
+          of: Deployment
+      - equal:
+          path: metadata.name
+          value: k8s-iae-k8s-image-availability-exporter
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.revisionHistoryLimit
+          value: 10
+      - equal:
+          path: spec.selector.matchLabels.app
+          value: k8s-iae-k8s-image-availability-exporter
+      - equal:
+          path: spec.template.metadata.labels.app
+          value: k8s-iae-k8s-image-availability-exporter
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: k8s-iae-k8s-image-availability-exporter
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --bind-address=:8080
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - containerPort: 8080
+              name: http
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet
+          value:
+            path: /healthz
+            port: http
+            scheme: HTTP
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value:
+            path: /healthz
+            port: http
+            scheme: HTTP
+      - notExists:
+          path: spec.template.spec.containers[0].env
+      - notExists:
+          path: spec.template.spec.nodeSelector
+      - notExists:
+          path: spec.template.spec.tolerations
+      - notExists:
+          path: spec.template.spec.affinity
+      - notExists:
+          path: spec.template.spec.imagePullSecrets
+      - notExists:
+          path: spec.template.spec.priorityClassName
+      - notExists:
+          path: spec.template.spec.volumes
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+
+  - it: uses a restrictive security context by default
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+
+  - it: uses "v" + appVersion as the default image tag
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/bilkoua/k8s-image-availability-exporter:v1.2.3
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+
+  - it: uses the edge image for an unreleased chart
+    documentSelector:
+      path: kind
+      value: Deployment
+    chart:
+      appVersion: 0.0.0
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/bilkoua/k8s-image-availability-exporter:edge
+
+  - it: overrides the image
+    documentSelector:
+      path: kind
+      value: Deployment
+    set:
+      k8sImageAvailabilityExporter.image:
+        repository: registry.example.com/k8s-iae
+        tag: edge
+        pullPolicy: Always
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/k8s-iae:edge
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: Always
+
+  - it: sets the recommended labels
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - isSubset:
+          path: metadata.labels
+          content:
+            helm.sh/chart: k8s-image-availability-exporter-9.9.9
+            app.kubernetes.io/name: k8s-iae-k8s-image-availability-exporter
+            app.kubernetes.io/instance: k8s-iae
+            app.kubernetes.io/managed-by: Helm
+            app.kubernetes.io/version: 1.2.3
+            app.kubernetes.io/component: monitoring
+
+  - it: passes args and env to the container
+    documentSelector:
+      path: kind
+      value: Deployment
+    set:
+      k8sImageAvailabilityExporter.args:
+        - --bind-address=:8080
+        - --check-interval=5m
+      k8sImageAvailabilityExporter.env:
+        - name: HTTPS_PROXY
+          value: http://proxy:3128
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --bind-address=:8080
+            - --check-interval=5m
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: HTTPS_PROXY
+              value: http://proxy:3128
+
+  - it: omits args when they are empty
+    documentSelector:
+      path: kind
+      value: Deployment
+    set:
+      k8sImageAvailabilityExporter.args: []
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].args
+
+  - it: restarts the pod when RBAC changes (checksum annotation)
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/rbac"]
+          pattern: ^[0-9a-f]{64}$
+
+  - it: keeps the checksum next to custom pod annotations
+    documentSelector:
+      path: kind
+      value: Deployment
+    set:
+      podAnnotations:
+        example.com/team: platform
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["example.com/team"]
+          value: platform
+      - exists:
+          path: spec.template.metadata.annotations["checksum/rbac"]
+
+  - it: sets deployment annotations
+    documentSelector:
+      path: kind
+      value: Deployment
+    set:
+      annotations:
+        example.com/owner: platform
+    asserts:
+      - equal:
+          path: metadata.annotations
+          value:
+            example.com/owner: platform
+
+  - it: passes scheduling, security and resources settings
+    documentSelector:
+      path: kind
+      value: Deployment
+    set:
+      replicaCount: 2
+      revisionHistoryLimit: 0
+      priorityClassName: system-cluster-critical
+      nodeSelector:
+        kubernetes.io/os: linux
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: monitoring
+          effect: NoSchedule
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution: []
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+      strategy:
+        type: Recreate
+      imagePullSecrets:
+        - name: registry
+      podSecurityContext:
+        fsGroup: 65532
+      securityContext:
+        readOnlyRootFilesystem: false
+      resources:
+        requests:
+          cpu: 10m
+          memory: 64Mi
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 2
+      - equal:
+          path: spec.revisionHistoryLimit
+          value: 0
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: system-cluster-critical
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            kubernetes.io/os: linux
+      - equal:
+          path: spec.template.spec.tolerations[0].key
+          value: dedicated
+      - exists:
+          path: spec.template.spec.affinity.podAntiAffinity
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].topologyKey
+          value: kubernetes.io/hostname
+      - equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: registry
+      - equal:
+          path: spec.template.spec.securityContext.fsGroup
+          value: 65532
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+
+  - it: mounts additional volumes
+    documentSelector:
+      path: kind
+      value: Deployment
+    set:
+      volumes:
+        - name: ca
+          configMap:
+            name: registry-ca
+      volumeMounts:
+        - name: ca
+          mountPath: /etc/registry-ca
+          readOnly: true
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - name: ca
+              configMap:
+                name: registry-ca
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - name: ca
+              mountPath: /etc/registry-ca
+              readOnly: true
+
+  - it: uses the release name as the full name when it contains the chart name
+    documentSelector:
+      path: kind
+      value: Deployment
+    release:
+      name: k8s-image-availability-exporter-prod
+    asserts:
+      - equal:
+          path: metadata.name
+          value: k8s-image-availability-exporter-prod
+
+  - it: honours fullnameOverride
+    documentSelector:
+      path: kind
+      value: Deployment
+    set:
+      fullnameOverride: iae
+    asserts:
+      - equal:
+          path: metadata.name
+          value: iae
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: iae

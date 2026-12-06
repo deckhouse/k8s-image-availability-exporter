@@ -1,29 +1,37 @@
 # k8s-image-availability-exporter
 
-![Version: 0.19.0](https://img.shields.io/badge/Version-0.19.0-informational?style=flat-square) ![AppVersion: 0.14.0](https://img.shields.io/badge/AppVersion-0.14.0-informational?style=flat-square)
-
 Application for monitoring the cluster workloads image presence in a container registry.
 
 ## Requirements
 
-Kubernetes: `>=1.14.0-0`
+Kubernetes: `>=1.21.0-0`
 
 ## Introduction
 
-This chart bootstraps a [k8s-image-availability-exporter](https://github.com/flant/k8s-image-availability-exporter) deployment on a [Kubernetes](http://kubernetes.io) cluster using the [Helm](https://helm.sh) package manager.
+This chart bootstraps a [k8s-image-availability-exporter](https://github.com/bilkoua/k8s-image-availability-exporter) deployment on a [Kubernetes](http://kubernetes.io) cluster using the [Helm](https://helm.sh) package manager.
+
+## Installing the chart
+
+The chart is published as an OCI artifact in the GitHub Container Registry:
+
+```bash
+helm install my-release oci://ghcr.io/bilkoua/charts/k8s-image-availability-exporter
+```
+
+**Homepage:** <https://github.com/bilkoua/k8s-image-availability-exporter>
 
 ## Maintainers
 
 | Name | Email | Url |
 | ---- | ------ | --- |
-| nabokihms | <max.nabokih@gmail.com> | <github.com/nabokihms> |
+| bilkoua |  | <https://github.com/bilkoua> |
 
 ## Values
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| k8sImageAvailabilityExporter.image.repository | string | `"registry.deckhouse.io/k8s-image-availability-exporter/k8s-image-availability-exporter"` | Repository to use for the k8s-image-availability-exporter deployment |
-| k8sImageAvailabilityExporter.image.tag | string | `""` | Image tag override for the default value (chart appVersion) |
+| k8sImageAvailabilityExporter.image.repository | string | `"docker.io/bilkoua/k8s-image-availability-exporter"` | Repository to use for the k8s-image-availability-exporter deployment |
+| k8sImageAvailabilityExporter.image.tag | string | `""` | Image tag override for the default value (`v` + chart appVersion) |
 | k8sImageAvailabilityExporter.image.pullPolicy | string | `"IfNotPresent"` | Image pull policy to use for the k8s-image-availability-exporter deployment |
 | k8sImageAvailabilityExporter.args | list | `["--bind-address=:8080"]` | Command line arguments for the exporter |
 | k8sImageAvailabilityExporter.useSecretsForPrivateRepositories | bool | `true` | Setting this to false will prevent k8s-iae having unconstrained cluster-wide secret access |
@@ -31,8 +39,8 @@ This chart bootstraps a [k8s-image-availability-exporter](https://github.com/fla
 | podAnnotations | object | `{}` | additional annotations added to the pod |
 | replicaCount | int | `1` | Number of replicas (pods) to launch. |
 | imagePullSecrets | list | `[]` | Reference to one or more secrets to be used when [pulling images](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/#create-a-pod-that-uses-your-secret) (from private registries). |
-| podSecurityContext | object | `{}` | Pod [security context](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#set-the-security-context-for-a-pod). See the [API reference](https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#security-context) for details. |
-| securityContext | object | `{}` | Container [security context](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#set-the-security-context-for-a-container). See the [API reference](https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#security-context-1) for details. |
+| podSecurityContext | object | `{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}}` | Pod [security context](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#set-the-security-context-for-a-pod). See the [API reference](https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#security-context) for details. |
+| securityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true}` | Container [security context](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#set-the-security-context-for-a-container). See the [API reference](https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#security-context-1) for details. |
 | nodeSelector | object | `{}` | [Node selector](https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodeselector) configuration. |
 | tolerations | list | `[]` | [Tolerations](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/) for node taints. See the [API reference](https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#scheduling) for details. |
 | affinity | object | `{}` | [Affinity](https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#affinity-and-anti-affinity) configuration. See the [API reference](https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#scheduling) for details. |
@@ -66,11 +74,11 @@ This chart bootstraps a [k8s-image-availability-exporter](https://github.com/fla
 Specify each parameter using the `--set key=value[,key=value]` argument to `helm install`. For example,
 
 ```bash
-helm install my-release k8s-image-availability-exporter --set k8sImageAvailabilityExporter.replicas=2
+helm install my-release oci://ghcr.io/bilkoua/charts/k8s-image-availability-exporter --set replicaCount=2
 ```
 
 Alternatively, one or more YAML files that specify the values for the above parameters can be provided while installing the chart. For example,
 
 ```bash
-helm install my-release k8s-image-availability-exporter -f values1.yaml,values2.yaml
+helm install my-release oci://ghcr.io/bilkoua/charts/k8s-image-availability-exporter -f values1.yaml -f values2.yaml
 ```

@@ -1,0 +1,104 @@
+suite: prometheus rule
+templates:
+  - templates/prometheus-rule.yaml
+release:
+  name: k8s-iae
+  namespace: monitoring
+capabilities:
+  majorVersion: 1
+  minorVersion: 34
+tests:
+  - it: is not rendered by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders an alert per controller kind
+    set:
+      prometheusRule.enabled: true
+    asserts:
+      - isKind:
+          of: PrometheusRule
+      - equal:
+          path: metadata.name
+          value: k8s-iae-k8s-image-availability-exporter
+      - lengthEqual:
+          path: spec.groups
+          count: 1
+      - lengthEqual:
+          path: spec.groups[0].rules
+          count: 4
+      - equal:
+          path: spec.groups[0].rules[0].alert
+          value: DeploymentImageUnavailable
+      - equal:
+          path: spec.groups[0].rules[1].alert
+          value: StatefulSetImageUnavailable
+      - equal:
+          path: spec.groups[0].rules[2].alert
+          value: DaemonSetImageUnavailable
+      - equal:
+          path: spec.groups[0].rules[3].alert
+          value: CronJobImageUnavailable
+      - matchRegex:
+          path: spec.groups[0].rules[3].expr
+          pattern: k8s_image_availability_exporter_available\{kind="cronjob"\} == 0
+      - matchRegex:
+          path: spec.groups[0].rules[0].expr
+          pattern: k8s_image_availability_exporter_available\{kind="deployment"\} == 0
+      - notExists:
+          path: spec.groups[0].rules[0].for
+      - matchRegex:
+          path: spec.groups[0].rules[0].annotations.message
+          pattern: Image \{\{ \$labels\.image \}\}
+      - equal:
+          path: spec.groups[0].rules[0].labels.severity
+          value: critical
+
+  - it: sets "for" on every alert
+    set:
+      prometheusRule.enabled: true
+      prometheusRule.for: 30m
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[*].for
+          value: 30m
+
+  - it: appends additional groups to the default ones
+    set:
+      prometheusRule.enabled: true
+      prometheusRule.additionalGroups:
+        - name: custom
+          rules:
+            - alert: CustomImageUnavailable
+              expr: k8s_image_availability_exporter_absent == 1
+    asserts:
+      - lengthEqual:
+          path: spec.groups
+          count: 2
+      - equal:
+          path: spec.groups[0].name
+          value: k8s-image-availability-exporter.rules
+      - equal:
+          path: spec.groups[1].name
+          value: custom
+      - equal:
+          path: spec.groups[1].rules[0].alert
+          value: CustomImageUnavailable
+
+  - it: renders only the additional groups without the default ones
+    set:
+      prometheusRule.enabled: true
+      prometheusRule.defaultGroupsEnabled: false
+      prometheusRule.additionalGroups:
+        - name: custom
+          rules:
+            - alert: CustomImageUnavailable
+              expr: k8s_image_availability_exporter_absent == 1
+    asserts:
+      - lengthEqual:
+          path: spec.groups
+          count: 1
+      - equal:
+          path: spec.groups[0].name
+          value: custom

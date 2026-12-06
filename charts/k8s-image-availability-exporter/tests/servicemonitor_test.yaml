@@ -1,0 +1,108 @@
+suite: service monitor
+templates:
+  - templates/service-monitor.yaml
+release:
+  name: k8s-iae
+  namespace: monitoring
+capabilities:
+  majorVersion: 1
+  minorVersion: 34
+tests:
+  - it: is not rendered by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: scrapes the http port of the exporter service
+    set:
+      serviceMonitor.enabled: true
+    asserts:
+      - isKind:
+          of: ServiceMonitor
+      - equal:
+          path: metadata.name
+          value: k8s-iae-k8s-image-availability-exporter
+      - notExists:
+          path: metadata.namespace
+      - equal:
+          path: spec.endpoints
+          value:
+            - port: http
+              interval: 15s
+              path: /metrics
+              honorLabels: false
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app: k8s-iae-k8s-image-availability-exporter
+      - equal:
+          path: spec.namespaceSelector.matchNames
+          value:
+            - monitoring
+
+  - it: applies the optional settings
+    set:
+      serviceMonitor:
+        enabled: true
+        namespace: prometheus
+        labels:
+          release: kube-prometheus-stack
+        annotations:
+          example.com/owner: platform
+        interval: 1m
+        scrapeTimeout: 30s
+        scheme: https
+        tlsConfig:
+          insecureSkipVerify: true
+        honorLabels: true
+        relabelings:
+          - targetLabel: cluster
+            replacement: prod
+        metricRelabelings:
+          - action: drop
+            regex: "{{ .Release.Name }}-.*"
+            sourceLabels: [pod]
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: prometheus
+      - isSubset:
+          path: metadata.labels
+          content:
+            app: k8s-iae-k8s-image-availability-exporter
+            release: kube-prometheus-stack
+      - equal:
+          path: metadata.annotations
+          value:
+            example.com/owner: platform
+      - equal:
+          path: spec.endpoints[0].interval
+          value: 1m
+      - equal:
+          path: spec.endpoints[0].scrapeTimeout
+          value: 30s
+      - equal:
+          path: spec.endpoints[0].scheme
+          value: https
+      - equal:
+          path: spec.endpoints[0].tlsConfig
+          value:
+            insecureSkipVerify: true
+      - equal:
+          path: spec.endpoints[0].honorLabels
+          value: true
+      - equal:
+          path: spec.endpoints[0].relabelings
+          value:
+            - targetLabel: cluster
+              replacement: prod
+      - equal:
+          path: spec.endpoints[0].metricRelabelings
+          value:
+            - action: drop
+              regex: k8s-iae-.*
+              sourceLabels: [pod]
+      - equal:
+          path: spec.namespaceSelector.matchNames
+          value:
+            - monitoring

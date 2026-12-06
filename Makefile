@@ -5,6 +5,7 @@ GOOS?=$(shell go env GOOS)
 GOARCH?=$(shell go env GOARCH)
 GOLANGCI_VERSION = 2.15.0
 HELM_DOCS_VERSION = 1.11.0
+HELM_UNITTEST_VERSION = 1.3.0
 
 ifeq ($(GOARCH),arm)
 	ARCH=armv7
@@ -58,3 +59,8 @@ docs: bin/helm-docs
 ###########
 test:
 	go test -race -cover -v ./...
+
+.PHONY: chart-test
+chart-test:
+	@helm plugin list | grep -q '^unittest' || helm plugin install https://github.com/helm-unittest/helm-unittest --version v$(HELM_UNITTEST_VERSION)
+	helm unittest charts/k8s-image-availability-exporter
