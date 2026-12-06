@@ -13,8 +13,10 @@ The Go version is the `toolchain` directive in `go.mod` (used by CI and the Dock
 
 ## Releasing
 
-Push a tag: `git tag v0.20.0 && git push origin v0.20.0`. The chart and app versions are taken from the tag
-(`Chart.yaml` keeps `0.0.0`; an unreleased chart installed from git uses the `edge` image).
+Push a tag (`git tag v0.20.0 && git push origin v0.20.0`) or run the CI workflow manually
+(Actions → CI → Run workflow) with the version, e.g. `0.20.0`: the manual run creates the tag.
+The chart and app versions are taken from the tag (`Chart.yaml` keeps `0.0.0`; an unreleased chart
+installed from git uses the `edge` image).
 
 CI pushes the image to Docker Hub and the chart to `oci://ghcr.io/bilkoua/charts`, and creates a GitHub release.
 A tag with a suffix (`v0.20.0-rc.1`) makes a pre-release and does not move `latest`.

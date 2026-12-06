@@ -8,6 +8,12 @@ on:
   pull_request:
     branches:
     - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version, e.g. 0.20.0 or 0.21.0-rc.1 (creates the tag v<version>)
+        required: true
+        type: string
 
 env:
   REGISTRY: docker.io
@@ -196,41 +202,59 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       stable: ${{ steps.version.outputs.stable }}
       app_version: ${{ steps.version.outputs.app_version }}
+      release: ${{ steps.version.outputs.release }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # Tag vX.Y.Z or vX.Y.Z-<suffix> (pre-release) sets both the app and the chart version.
+      # A release comes from a pushed tag or a manual run; vX.Y.Z-<suffix> is a pre-release.
       - name: Determine version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
-            echo "version=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-            echo "stable=false" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            tag="v${INPUT_VERSION#v}"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            {
+              echo "version=${GITHUB_SHA::7}"
+              echo "stable=false"
+              echo "release=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          if [[ ! "${GITHUB_REF_NAME}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then
-            echo "::error::Tag ${GITHUB_REF_NAME} is neither vX.Y.Z nor vX.Y.Z-<suffix>"
+          if [[ ! "${tag}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then
+            echo "::error::Version ${tag} is neither vX.Y.Z nor vX.Y.Z-<suffix>"
             exit 1
           fi
           if [[ -n "${BASH_REMATCH[3]}" ]]; then stable=false; else stable=true; fi
+
+          existing="$(git ls-remote origin "refs/tags/${tag}" "refs/tags/${tag}^{}" | sort -k2 | tail -1 | cut -f1)"
+          if [[ -n "${existing}" && "${existing}" != "${GITHUB_SHA}" ]]; then
+            echo "::error::Tag ${tag} already exists and points to ${existing}, not ${GITHUB_SHA}"
+            exit 1
+          fi
+
           {
-            echo "version=${GITHUB_REF_NAME}"
+            echo "version=${tag}"
             echo "stable=${stable}"
-            echo "app_version=${GITHUB_REF_NAME#v}"
+            echo "release=true"
+            echo "app_version=${tag#v}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Helm
-        if: github.ref_type == 'tag'
+        if: steps.version.outputs.release == 'true'
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: ${{ env.HELM_VERSION }}
 
       - name: Check that the chart version is not published yet
-        if: github.ref_type == 'tag'
+        if: steps.version.outputs.release == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHART_VERSION: ${{ steps.version.outputs.app_version }}
@@ -260,9 +284,9 @@ jobs:
           flavor: |
             latest=false
           tags: |
-            type=ref,event=tag
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.release == 'true' }}
+            type=semver,pattern={{version}},value=${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.release == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.release == 'true' }}
             type=raw,value=latest,enable=${{ steps.version.outputs.stable == 'true' }}
             type=edge
             type=ref,event=pr
@@ -297,7 +321,7 @@ jobs:
 
   release:
     name: Release
-    if: github.ref_type == 'tag'
+    if: needs.publish.outputs.release == 'true'
     runs-on: ubuntu-latest
     needs: publish
     permissions:
@@ -380,7 +404,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           STABLE: ${{ needs.publish.outputs.stable }}
+          TAG: ${{ needs.publish.outputs.version }}
         run: |
-          args=(--verify-tag --generate-notes)
+          args=(--target "${GITHUB_SHA}" --generate-notes)
           if [[ "${STABLE}" != "true" ]]; then args+=(--prerelease); fi
-          gh release create "${GITHUB_REF_NAME}" "${args[@]}" dist/*.tgz
+          gh release create "${TAG}" "${args[@]}" dist/*.tgz
