@@ -1,7 +1,11 @@
 # k8s-image-availability-exporter
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/flant/k8s-image-availability-exporter.svg)](https://pkg.go.dev/github.com/flant/k8s-image-availability-exporter)
-[![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/k8s-image-availability-exporter)](https://artifacthub.io/packages/search?repo=k8s-image-availability-exporter)
+[![CI](https://github.com/bilkoua/k8s-image-availability-exporter/actions/workflows/ci.yml/badge.svg)](https://github.com/bilkoua/k8s-image-availability-exporter/actions/workflows/ci.yml)
+[![Docker Hub](https://img.shields.io/docker/v/bilkoua/k8s-image-availability-exporter?sort=semver&label=docker%20hub)](https://hub.docker.com/r/bilkoua/k8s-image-availability-exporter)
+
+> Maintained fork of [deckhouse/k8s-image-availability-exporter](https://github.com/deckhouse/k8s-image-availability-exporter),
+> which is barely developed anymore: up-to-date dependencies, distroless Debian 13 non-root multi-arch images,
+> and fixes such as [upstream #343](https://github.com/deckhouse/k8s-image-availability-exporter/issues/343).
 
 k8s-image-availability-exporter (or *k8s-iae* for short) is a Prometheus exporter that warns you proactively about images that are defined in Kubernetes objects (e.g., an `image` field in the Deployment) but are not available in the container registry (such as Docker Registry, etc.).
 
@@ -19,19 +23,32 @@ Receiving alerts when container images related to running Kubernetes controllers
 
 ### Container image
 
-Ready-to-use container images are available in the Deckhouse registry:
+Multi-arch images are available on [Docker Hub](https://hub.docker.com/r/bilkoua/k8s-image-availability-exporter)
+(tags `vX.Y.Z`, `X.Y.Z`, `X.Y`, `latest`, `edge` for `main`):
 
 ```bash
-docker pull registry.deckhouse.io/k8s-image-availability-exporter/k8s-image-availability-exporter:latest
+docker pull bilkoua/k8s-image-availability-exporter:latest
+```
+
+Images and charts are signed with cosign (keyless):
+
+```bash
+cosign verify bilkoua/k8s-image-availability-exporter:latest \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github.com/bilkoua/k8s-image-availability-exporter/\.github/workflows/ci\.yml@refs/(heads/main|tags/v.+)$'
 ```
 
 ### Helm Chart
 
-The helm chart is available on [artifacthub](https://artifacthub.io/packages/helm/k8s-image-availability-exporter/k8s-image-availability-exporter). Follow instructions on the page to install it.
+```bash
+helm install k8s-image-availability-exporter oci://ghcr.io/bilkoua/charts/k8s-image-availability-exporter \
+  --namespace kube-system
+```
 
 ### Prometheus integration
 
-Here's how you can configure Prometheus or prometheus-operator to scrape metrics from `k8s-image-availability-exporter`.
+Here's how you can configure Prometheus or prometheus-operator to scrape metrics from `k8s-image-availability-exporter`
+installed with the helm command above (with prometheus-operator, you can also set `serviceMonitor.enabled=true` in the chart).
 
 #### Prometheus
 
@@ -47,7 +64,7 @@ Here's how you can configure Prometheus or prometheus-operator to scrape metrics
       - kube-system
   relabel_configs:
   - source_labels: [__meta_kubernetes_pod_label_app]
-    regex: image-availability-exporter
+    regex: k8s-image-availability-exporter
     action: keep
 ```
 
@@ -61,13 +78,13 @@ metadata:
   namespace: kube-system
 spec:
   podMetricsEndpoints:
-  - port: http-metrics
+  - port: http
     scheme: http
     honorLabels: true
     scrapeTimeout: 10s
   selector:
     matchLabels:
-      app: image-availability-exporter
+      app: k8s-image-availability-exporter
   namespaceSelector:
     matchNames:
     - kube-system
@@ -75,7 +92,9 @@ spec:
 
 ### Alerting
 
-Here's how to alert based on these metrics:
+Here's how to alert based on these metrics. A check result is kept until the next check, so set `for`
+longer than `-check-interval` (10 minutes by default) to avoid alerts on a single failed check.
+A shorter interval detects missing images sooner at the cost of more registry requests.
 
 #### Prometheus
 
@@ -143,12 +162,16 @@ groups:
 Usage of k8s-image-availability-exporter:
   -allow-plain-http
     	whether to fallback to HTTP scheme for registries that don't support HTTPS
+  -allowed-images string
+    	tilde-separated image regexes to allow, each image will be checked against this list of regexes
+  -aws-region string
+    	AWS region for ECR authentication, defaults to the region of the image registry
   -bind-address string
     	address:port to bind /metrics endpoint to (default ":8080")
   -capath value
     	path to a file that contains CA certificates in the PEM format
   -check-interval duration
-    	image re-check interval (default 1m0s)
+    	time in which all images are checked (default 10m0s)
   -default-registry string
     	default registry to use in absence of a fully qualified image name, defaults to "index.docker.io"
   -force-check-disabled-controllers value
@@ -159,6 +182,8 @@ Usage of k8s-image-availability-exporter:
     	Add a mirror repository (format: original=mirror)
   -namespace-label string
     	namespace label for checks, a namespace with the label set to false is skipped
+  -registry-concurrency int
+    	maximum number of concurrent checks per registry (default 5)
   -skip-registry-cert-verification
     	whether to skip registries' certificate verification
 ```
@@ -185,6 +210,8 @@ Each metric has the following labels:
 
 ## Compatibility
 
-k8s-image-availability-exporter is compatible with Kubernetes 1.15+ and Docker Registry V2 compliant container registries.
+k8s-image-availability-exporter is compatible with Kubernetes 1.21+ and Docker Registry V2 compliant container registries.
 
 Since the exporter operates as a Deployment, it *does not* support container registries that should be accessed via authorization on a node.
+
+Development and releases: [CONTRIBUTING.md](CONTRIBUTING.md).
