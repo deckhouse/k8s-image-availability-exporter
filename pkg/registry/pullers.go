@@ -33,9 +33,8 @@ type pullerCache struct {
 	entries map[pullerKey]*pullerEntry
 }
 
-// head checks the manifest with a HEAD request. Any failure of a reused puller is retried with a new one:
-// go-containerregistry refreshes a token only on 401, while some registries (ECR Public)
-// answer an expired token with 400.
+// head checks the manifest with a HEAD request. A rejected token of a reused puller
+// is retried with a new one.
 func (c *pullerCache) head(ctx context.Context, ref name.Reference, kc authn.Keychain, registryTransport http.RoundTripper) error {
 	auth, err := authn.Resolve(ctx, kc, ref.Context())
 	if err != nil {
@@ -54,7 +53,7 @@ func (c *pullerCache) head(ctx context.Context, ref name.Reference, kc authn.Key
 
 	_, err = puller.Head(ctx, ref)
 
-	if reused && err != nil && !IsAbsent(err) && !IsOldRegistry(err) {
+	if reused && (IsAuthnFail(err) || IsAuthzFail(err)) {
 		if puller, err = c.add(key, auth, registryTransport); err != nil {
 			return err
 		}
