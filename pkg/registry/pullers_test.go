@@ -21,6 +21,8 @@ type bearerRegistry struct {
 	mu       sync.Mutex
 	requests map[string]int
 	token    int // the only accepted token is "token-<token>"
+	// invalidTokenStatus answers a manifest request with an invalid token instead of a challenge
+	invalidTokenStatus int
 }
 
 func newBearerRegistry(t *testing.T) *bearerRegistry {
@@ -47,6 +49,10 @@ func newBearerRegistry(t *testing.T) *bearerRegistry {
 		case strings.Contains(req.URL.Path, "/manifests/"):
 			r.requests["head"]++
 			if !authorized {
+				if r.invalidTokenStatus != 0 && req.Header.Get("Authorization") != "" {
+					w.WriteHeader(r.invalidTokenStatus)
+					return
+				}
 				challenge()
 				return
 			}
@@ -130,6 +136,19 @@ func TestPullersDropUnused(t *testing.T) {
 
 	rc.pullers.dropUnused()
 	rc.pullers.dropUnused() // not used since the last call: dropped
+	require.Equal(t, store.Available, rc.checkImageAvailability(log, reg.image("app:1.0"), nil))
+	require.Equal(t, 2, reg.counts()["token"])
+}
+
+// ECR Public answers an expired token with 400 instead of 401.
+func TestPullersRefreshTokenRejectedWithBadRequest(t *testing.T) {
+	reg := newBearerRegistry(t)
+	reg.invalidTokenStatus = http.StatusBadRequest
+	rc, log := newTestChecker()
+
+	require.Equal(t, store.Available, rc.checkImageAvailability(log, reg.image("app:1.0"), nil))
+	reg.expireToken()
+
 	require.Equal(t, store.Available, rc.checkImageAvailability(log, reg.image("app:1.0"), nil))
 	require.Equal(t, 2, reg.counts()["token"])
 }
